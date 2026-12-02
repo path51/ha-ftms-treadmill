@@ -110,10 +110,17 @@ class Treadmill:
         self._has_control = False
         self._can_control = False
         self._write_response = True
+        # Advertising nearby, so a command can connect on demand.
+        self.in_range = bluetooth.async_address_present(hass, self.address, connectable=True)
 
     @property
     def available(self) -> bool:
         return self._client is not None and self._client.is_connected
+
+    def set_in_range(self, in_range: bool) -> None:
+        if in_range != self.in_range:
+            self.in_range = in_range
+            self._update_listeners()
 
     def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
         self._listeners.add(cb)
@@ -274,6 +281,10 @@ class TreadmillEntity(Entity):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
+    # Controls stay usable while the treadmill is in range but not yet connected:
+    # Home Assistant skips service calls to unavailable entities, which would stop
+    # a command from triggering the on-demand connect.
+    _control = False
 
     def __init__(self, treadmill: Treadmill, key: str, name: str) -> None:
         self._treadmill = treadmill
@@ -287,7 +298,7 @@ class TreadmillEntity(Entity):
 
     @property
     def available(self) -> bool:
-        return self._treadmill.available
+        return self._treadmill.available or (self._control and self._treadmill.in_range)
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(self._treadmill.add_listener(self.async_write_ha_state))
@@ -314,6 +325,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TreadmillConfigEntry) ->
     def _advertised(
         _info: bluetooth.BluetoothServiceInfoBleak, _change: bluetooth.BluetoothChange
     ) -> None:
+        treadmill.set_in_range(True)
         if not treadmill.available:
             entry.async_create_background_task(
                 hass, treadmill.try_connect(), f"{DOMAIN}_connect"
@@ -325,6 +337,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: TreadmillConfigEntry) ->
             _advertised,
             bluetooth.BluetoothCallbackMatcher(address=address, connectable=True),
             bluetooth.BluetoothScanningMode.ACTIVE,
+        )
+    )
+    entry.async_on_unload(
+        bluetooth.async_track_unavailable(
+            hass, lambda _info: treadmill.set_in_range(False), address, connectable=True
         )
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

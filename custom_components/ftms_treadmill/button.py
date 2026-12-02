@@ -24,6 +24,7 @@ async def async_setup_entry(
 
 
 class StartButton(TreadmillEntity, ButtonEntity):
+    _control = True
     _attr_icon = "mdi:play"
 
     async def async_press(self) -> None:
@@ -31,6 +32,7 @@ class StartButton(TreadmillEntity, ButtonEntity):
 
 
 class StopButton(TreadmillEntity, ButtonEntity):
+    _control = True
     _attr_icon = "mdi:stop"
 
     async def async_press(self) -> None:
@@ -38,6 +40,7 @@ class StopButton(TreadmillEntity, ButtonEntity):
 
 
 class PauseButton(TreadmillEntity, ButtonEntity):
+    _control = True
     _attr_icon = "mdi:pause"
 
     async def async_press(self) -> None:
@@ -45,6 +48,7 @@ class PauseButton(TreadmillEntity, ButtonEntity):
 
 
 class ResetButton(TreadmillEntity, ButtonEntity):
+    _control = True
     _attr_icon = "mdi:restore"
 
     async def async_press(self) -> None:

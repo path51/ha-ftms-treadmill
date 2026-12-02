@@ -23,6 +23,7 @@ async def async_setup_entry(
 
 class TreadmillNumber(TreadmillEntity, NumberEntity):
     _attr_mode = NumberMode.BOX
+    _control = True
     _data_key: str
 
     @property

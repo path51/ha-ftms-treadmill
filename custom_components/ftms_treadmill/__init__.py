@@ -40,6 +40,10 @@ TREADMILL_DATA = "00002acd-0000-1000-8000-00805f9b34fb"
 SPEED_RANGE = "00002ad4-0000-1000-8000-00805f9b34fb"
 INCLINE_RANGE = "00002ad5-0000-1000-8000-00805f9b34fb"
 CONTROL_POINT = "00002ad9-0000-1000-8000-00805f9b34fb"
+# bleak_retry_connector waits a fixed 20 s per attempt; a stuck attempt is better cut
+# short and retried. 12 s still leaves room for a first connect without cached services.
+ATTEMPT_TIMEOUT = 12
+CONNECT_ATTEMPTS = 3
 MANUFACTURER_NAME = "00002a29-0000-1000-8000-00805f9b34fb"
 MODEL_NUMBER = "00002a24-0000-1000-8000-00805f9b34fb"
 
@@ -113,7 +117,9 @@ class Treadmill:
         self._has_control = False
         self._can_control = False
         self._write_response = True
-        self._disconnected_at = 0.0
+        # Also at startup: only connect on an advertisement seen after setup, not on a
+        # stale one from before Home Assistant (re)started.
+        self._disconnected_at = monotonic_time_coarse()
         # Advertising nearby, so a command can connect on demand.
         self.in_range = bluetooth.async_address_present(hass, self.address, connectable=True)
 
@@ -158,12 +164,24 @@ class Treadmill:
             )
             if device is None:
                 raise HomeAssistantError(f"Treadmill {self.address} is not in range")
-            client = await establish_connection(
-                BleakClientWithServiceCache,
-                device,
-                self.name,
-                disconnected_callback=self._on_disconnect,
-            )
+            for attempt in range(1, CONNECT_ATTEMPTS + 1):
+                try:
+                    async with asyncio.timeout(ATTEMPT_TIMEOUT):
+                        client = await establish_connection(
+                            BleakClientWithServiceCache,
+                            device,
+                            self.name,
+                            disconnected_callback=self._on_disconnect,
+                            max_attempts=1,
+                        )
+                    break
+                except (BleakError, TimeoutError) as err:
+                    if attempt == CONNECT_ATTEMPTS:
+                        raise
+                    _LOGGER.debug("Connect attempt %s to %s failed: %r", attempt, self.address, err)
+                    device = bluetooth.async_ble_device_from_address(
+                        self.hass, self.address, connectable=True
+                    ) or device
             try:
                 await self._read_ranges(client)
                 await self._read_device_info(client)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from datetime import timedelta
 import hashlib
 import logging
 from pathlib import Path
@@ -22,6 +23,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
@@ -322,14 +324,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: TreadmillConfigEntry) ->
     address = treadmill.address
 
     @callback
-    def _advertised(
-        _info: bluetooth.BluetoothServiceInfoBleak, _change: bluetooth.BluetoothChange
-    ) -> None:
-        treadmill.set_in_range(True)
+    def _reconnect(*_args) -> None:
         if not treadmill.available:
             entry.async_create_background_task(
                 hass, treadmill.try_connect(), f"{DOMAIN}_connect"
             )
+
+    @callback
+    def _advertised(
+        _info: bluetooth.BluetoothServiceInfoBleak, _change: bluetooth.BluetoothChange
+    ) -> None:
+        treadmill.set_in_range(True)
+        _reconnect()
+
+    # Home Assistant does not repeat callbacks for identical advertisements, so after
+    # the treadmill is power-cycled the callback above may stay silent for minutes.
+    entry.async_on_unload(
+        async_track_time_interval(hass, _reconnect, timedelta(seconds=10))
+    )
 
     entry.async_on_unload(
         bluetooth.async_register_callback(

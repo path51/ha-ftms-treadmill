@@ -7,6 +7,7 @@ const KEYS = {
            "heart_rate", "elapsed_time", "remaining_time", "power"],
   number: ["target_speed", "target_incline"],
   button: ["start", "stop", "pause", "reset"],
+  switch: ["power"],  // stored as power_switch: "power" is also a sensor
 };
 const SEND_DELAY = 700;   // ms after the last +/- tap before the value is sent
 const PENDING_TTL = 6000; // ms to show a sent target before falling back to the live value
@@ -75,6 +76,12 @@ const STYLE = `
   .act.reset { flex: 0 0 48px; }
   .act.busy { opacity: .6; }
   .warn { color: var(--error-color, #db4437); }
+  .pwr { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--secondary-background-color); color: var(--secondary-text-color); }
+  .pwr.on { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .pwr.busy { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .45; } }
+  .watts { font-variant-numeric: tabular-nums; }
 `;
 
 const metric = (k, label, gauge) => `
@@ -122,7 +129,8 @@ class FtmsTreadmillCard extends HTMLElement {
       const key = (KEYS[domain] || [])
         .filter((k) => obj === k || obj.endsWith("_" + k))
         .sort((a, b) => b.length - a.length)[0];
-      if (key && !found[key]) found[key] = id;
+      const slot = domain === "switch" ? `${key}_switch` : key;
+      if (key && !found[slot]) found[slot] = id;
     }
     Object.assign(found, this._config.entities || {});
     return Object.keys(found).length ? { ...found, device } : null;
@@ -135,7 +143,8 @@ class FtmsTreadmillCard extends HTMLElement {
         <div class="head">
           <ha-icon icon="mdi:treadmill"></ha-icon>
           <div class="name" id="name"></div>
-          <div class="status" id="status" aria-live="polite"><span class="dot"></span><span id="status-text"></span></div>
+          <div class="status" id="status" aria-live="polite"><span class="dot"></span><span id="status-text"></span><span class="watts" id="watts"></span></div>
+          <button class="pwr" id="power-btn" role="switch" aria-label="Treadmill power"><ha-icon icon="mdi:power"></ha-icon></button>
         </div>
         <div class="warn" id="warn" hidden>No FTMS Treadmill entities found. Set up the FTMS Treadmill integration,
           or set <code>device_id</code> / <code>entities</code> in the card configuration.</div>
@@ -157,6 +166,7 @@ class FtmsTreadmillCard extends HTMLElement {
       this._el(`${k}-inc`).addEventListener("click", () => this._adjust(k, 1));
     }
     for (const b of KEYS.button) this._el(`${b}-btn`).addEventListener("click", () => this._press(b));
+    this._el("power-btn").addEventListener("click", () => this._togglePower());
   }
 
   set hass(hass) {
@@ -180,7 +190,23 @@ class FtmsTreadmillCard extends HTMLElement {
     const speed = num(speedState), incline = num(st("incline"));
     this._running = available && speed > 0;
     $("status").classList.toggle("running", this._running);
-    $("status-text").textContent = !available ? "Disconnected" : this._running ? "Running" : "Stopped";
+    // Power plug (optional): off, powering off (stop + wait for the deck), connecting.
+    const pw = st("power_switch"), pa = pw?.attributes || {};
+    const plugOn = pw?.state === "on", shutting = !!pa.shutting_down;
+    const watts = num(pa.power_sensor ? hass.states[pa.power_sensor] : undefined);
+    $("status-text").textContent = shutting ? "Powering off…"
+      : pw && pw.state === "off" ? "Off"
+      : !available ? (plugOn ? "Connecting…" : "Disconnected")
+      : this._running ? "Running" : "Stopped";
+    $("watts").textContent = plugOn && watts != null ? `· ${Math.round(watts)} W` : "";
+    const pbtn = $("power-btn");
+    pbtn.hidden = !pw;
+    pbtn.disabled = !pw || ["unavailable", "unknown"].includes(pw.state) || shutting;
+    pbtn.classList.toggle("on", plugOn);
+    pbtn.classList.toggle("busy", shutting);
+    pbtn.setAttribute("aria-checked", String(plugOn));
+    pbtn.title = shutting ? "Powering off: waiting for the belt and deck to stop"
+      : plugOn ? "Power off (stops the belt first)" : "Power on";
 
     // Speed and incline: live value, gauge, pending target.
     const speedNum = st("target_speed"), inclineNum = st("target_incline");
@@ -271,6 +297,16 @@ class FtmsTreadmillCard extends HTMLElement {
     }
   }
 
+  async _togglePower() {
+    const pw = this._hass.states[this._ents.power_switch];
+    if (!pw) return;
+    try {
+      await this._hass.callService("switch", pw.state === "on" ? "turn_off" : "turn_on", { entity_id: pw.entity_id });
+    } catch (err) {
+      this._notify(err);
+    }
+  }
+
   _notify(err) {
     this.dispatchEvent(new CustomEvent("hass-notification", {
       detail: { message: err?.message || String(err) }, bubbles: true, composed: true,
@@ -283,7 +319,7 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: "ftms-treadmill-card",
   name: "FTMS Treadmill",
-  description: "Live speed, incline and workout stats with treadmill controls.",
+  description: "Live speed, incline and workout stats with treadmill and power controls.",
   preview: false,
   documentationURL: "https://github.com/path51/ha-ftms-treadmill",
 });

@@ -30,6 +30,8 @@ type: custom:ftms-treadmill-card
 
 It shows live speed and incline with +/- controls (enabled while the belt is running),
 time, distance, calories and heart rate, and Start / Pause / Stop / Reset buttons.
+With a power switch configured it also gets a power button in the header, and the
+status shows Off / Connecting… / Powering off… and the plug's power draw.
 With one treadmill it finds the entities on its own. Optional settings:
 
 ```yaml

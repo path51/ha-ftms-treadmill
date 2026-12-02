@@ -1,0 +1,22 @@
+{
+  "domain": "ftms_treadmill",
+  "name": "FTMS Treadmill",
+  "bluetooth": [
+    {
+      "service_uuid": "00001826-0000-1000-8000-00805f9b34fb",
+      "connectable": true
+    }
+  ],
+  "codeowners": [
+    "@path51"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "bluetooth_adapters"
+  ],
+  "documentation": "https://github.com/path51/ha-ftms-treadmill",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/path51/ha-ftms-treadmill/issues",
+  "requirements": [],
+  "version": "0.2.0"
+}

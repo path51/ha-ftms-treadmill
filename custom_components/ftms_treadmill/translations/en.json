@@ -1,0 +1,19 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "description": "Choose the treadmill to set up.",
+        "data": { "address": "Device" }
+      },
+      "confirm": {
+        "description": "Set up {name}? Close any treadmill app first: the treadmill accepts only one Bluetooth connection."
+      }
+    },
+    "abort": {
+      "already_configured": "This treadmill is already configured.",
+      "not_treadmill": "This fitness machine is not a treadmill.",
+      "no_devices_found": "No Bluetooth FTMS treadmill found. Turn the treadmill on and try again."
+    }
+  }
+}

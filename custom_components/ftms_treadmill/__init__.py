@@ -4,25 +4,33 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import hashlib
 import logging
+from pathlib import Path
 
 from bleak import BleakClient
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from homeassistant.components import bluetooth
+from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.typing import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "ftms_treadmill"
 PLATFORMS = [Platform.BUTTON, Platform.NUMBER, Platform.SENSOR]
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+CARD_FILE = Path(__file__).parent / "frontend" / "ftms-treadmill-card.js"
+CARD_URL = f"/{DOMAIN}/{CARD_FILE.name}"
 
 FTMS_SERVICE = "00001826-0000-1000-8000-00805f9b34fb"
 TREADMILL_DATA = "00002acd-0000-1000-8000-00805f9b34fb"
@@ -283,6 +291,19 @@ class TreadmillEntity(Entity):
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(self._treadmill.add_listener(self.async_write_ha_state))
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Serve the dashboard card and load it on every frontend page."""
+    # The URL carries a content hash, so the file can be cached and still updates on change.
+    tag = await hass.async_add_executor_job(
+        lambda: hashlib.sha256(CARD_FILE.read_bytes()).hexdigest()[:8]
+    )
+    await hass.http.async_register_static_paths(
+        [StaticPathConfig(CARD_URL, str(CARD_FILE), cache_headers=True)]
+    )
+    add_extra_js_url(hass, f"{CARD_URL}?v={tag}")
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: TreadmillConfigEntry) -> bool:

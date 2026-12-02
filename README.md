@@ -18,6 +18,27 @@ Sensors only update for the fields your treadmill sends; others stay `unknown`.
 The target speed control uses mph when Home Assistant's unit system is US customary,
 and km/h when it is metric.
 
+## Dashboard card
+
+The integration ships a treadmill card and loads it automatically, so no dashboard
+resource is needed. Add it to a dashboard with:
+
+```yaml
+type: custom:ftms-treadmill-card
+```
+
+It shows live speed and incline with +/- controls (enabled while the belt is running),
+time, distance, calories and heart rate, and Start / Pause / Stop / Reset buttons.
+With one treadmill it finds the entities on its own. Optional settings:
+
+```yaml
+type: custom:ftms-treadmill-card
+name: Treadmill            # header title (default: device name)
+device_id: 0123abcd...     # pick a treadmill when you have more than one
+entities:                  # override any entity the card picks
+  speed: sensor.my_treadmill_speed
+```
+
 ## Install
 
 **HACS:** add `https://github.com/path51/ha-ftms-treadmill` as a custom repository

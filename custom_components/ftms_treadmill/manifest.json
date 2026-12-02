@@ -12,11 +12,13 @@
   ],
   "config_flow": true,
   "dependencies": [
-    "bluetooth_adapters"
+    "bluetooth_adapters",
+    "frontend",
+    "http"
   ],
   "documentation": "https://github.com/path51/ha-ftms-treadmill",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/path51/ha-ftms-treadmill/issues",
   "requirements": [],
-  "version": "0.3.1"
+  "version": "0.4.0"
 }

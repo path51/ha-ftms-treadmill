@@ -12,7 +12,7 @@ Tested on the **Wellfit TM029**. Other FTMS treadmills should work; reports are 
 |---|---|
 | Sensors | Speed, average speed, incline, distance, elevation gain, calories, heart rate, elapsed time, remaining time, power |
 | Numbers | Target speed, target incline (limits come from the treadmill) |
-| Buttons | Start, stop |
+| Buttons | Start, stop, pause, reset |
 
 Sensors only update for the fields your treadmill sends; others stay `unknown`.
 The target speed control uses mph when Home Assistant's unit system is US customary,

@@ -253,6 +253,13 @@ class Treadmill:
     async def stop(self) -> None:
         await self._command(b"\x08\x01")  # Stop or Pause: 0x01 = stop
 
+    async def pause(self) -> None:
+        await self._command(b"\x08\x02")  # Stop or Pause: 0x02 = pause
+
+    async def reset(self) -> None:
+        await self._command(b"\x01")
+        self._has_control = False  # Reset releases control
+
 
 class TreadmillEntity(Entity):
     """Base for entities fed by a Treadmill."""

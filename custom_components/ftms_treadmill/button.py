@@ -1,4 +1,4 @@
-"""Treadmill start and stop buttons."""
+"""Treadmill start, stop, pause and reset buttons."""
 
 from __future__ import annotations
 
@@ -15,7 +15,12 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     tm = entry.runtime_data
-    async_add_entities([StartButton(tm, "start", "Start"), StopButton(tm, "stop", "Stop")])
+    async_add_entities([
+        StartButton(tm, "start", "Start"),
+        StopButton(tm, "stop", "Stop"),
+        PauseButton(tm, "pause", "Pause"),
+        ResetButton(tm, "reset", "Reset"),
+    ])
 
 
 class StartButton(TreadmillEntity, ButtonEntity):
@@ -30,3 +35,17 @@ class StopButton(TreadmillEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self._treadmill.stop()
+
+
+class PauseButton(TreadmillEntity, ButtonEntity):
+    _attr_icon = "mdi:pause"
+
+    async def async_press(self) -> None:
+        await self._treadmill.pause()
+
+
+class ResetButton(TreadmillEntity, ButtonEntity):
+    _attr_icon = "mdi:restore"
+
+    async def async_press(self) -> None:
+        await self._treadmill.reset()

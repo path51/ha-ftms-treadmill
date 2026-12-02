@@ -12,6 +12,7 @@ from pathlib import Path
 from bleak import BleakClient
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+from bluetooth_data_tools import monotonic_time_coarse
 
 from homeassistant.components import bluetooth
 from homeassistant.components.frontend import add_extra_js_url
@@ -112,6 +113,7 @@ class Treadmill:
         self._has_control = False
         self._can_control = False
         self._write_response = True
+        self._disconnected_at = 0.0
         # Advertising nearby, so a command can connect on demand.
         self.in_range = bluetooth.async_address_present(hass, self.address, connectable=True)
 
@@ -135,6 +137,12 @@ class Treadmill:
     async def try_connect(self) -> None:
         """Connect if possible; failures are expected while the treadmill is off."""
         if self.available or self._lock.locked():
+            return
+        # Wait for an advertisement newer than the last disconnect. A connect started
+        # while the treadmill is still off or booting can hang for bleak's full 20 s
+        # timeout before retrying; one started after it advertises takes under a second.
+        info = bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
+        if info is None or info.time <= self._disconnected_at:
             return
         try:
             await self.connect()
@@ -215,6 +223,7 @@ class Treadmill:
 
     def _on_disconnect(self, _client: BleakClient) -> None:
         _LOGGER.debug("Disconnected from %s", self.address)
+        self._disconnected_at = monotonic_time_coarse()
         self._client = None
         self._update_listeners()
 
@@ -339,8 +348,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: TreadmillConfigEntry) ->
 
     # Home Assistant does not repeat callbacks for identical advertisements, so after
     # the treadmill is power-cycled the callback above may stay silent for minutes.
+    # The check is cheap: try_connect only connects once a fresh advertisement exists.
     entry.async_on_unload(
-        async_track_time_interval(hass, _reconnect, timedelta(seconds=10))
+        async_track_time_interval(hass, _reconnect, timedelta(seconds=2))
     )
 
     entry.async_on_unload(

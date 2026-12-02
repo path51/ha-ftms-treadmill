@@ -10,10 +10,12 @@ from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_discovered_service_info,
 )
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.const import CONF_ADDRESS
+from homeassistant.core import callback
+from homeassistant.helpers import selector
 
-from . import DOMAIN, FTMS_SERVICE
+from . import CONF_POWER_SENSOR, CONF_POWER_SWITCH, DOMAIN, FTMS_SERVICE
 
 
 def _is_treadmill(info: BluetoothServiceInfoBleak) -> bool:
@@ -24,6 +26,11 @@ def _is_treadmill(info: BluetoothServiceInfoBleak) -> bool:
 
 class FtmsTreadmillConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        return FtmsTreadmillOptionsFlow()
 
     def __init__(self) -> None:
         self._name = ""
@@ -77,3 +84,19 @@ class FtmsTreadmillConfigFlow(ConfigFlow, domain=DOMAIN):
                 )}
             ),
         )
+
+
+class FtmsTreadmillOptionsFlow(OptionsFlow):
+    """The smart plug the treadmill is powered from (optional)."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        opts = self.config_entry.options
+        schema = vol.Schema({
+            vol.Optional(CONF_POWER_SWITCH, description={"suggested_value": opts.get(CONF_POWER_SWITCH)}):
+                selector.EntitySelector(selector.EntitySelectorConfig(domain=["switch", "light", "input_boolean"])),
+            vol.Optional(CONF_POWER_SENSOR, description={"suggested_value": opts.get(CONF_POWER_SENSOR)}):
+                selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor", device_class="power")),
+        })
+        return self.async_show_form(step_id="init", data_schema=schema)

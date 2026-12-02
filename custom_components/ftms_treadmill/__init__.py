@@ -18,19 +18,27 @@ from homeassistant.components import bluetooth
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import ATTR_ENTITY_ID, STATE_ON, Platform
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity import Entity
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "ftms_treadmill"
-PLATFORMS = [Platform.BUTTON, Platform.NUMBER, Platform.SENSOR]
+PLATFORMS = [Platform.BUTTON, Platform.NUMBER, Platform.SENSOR, Platform.SWITCH]
+
+# Options: the smart plug the treadmill is powered from, and its power meter.
+CONF_POWER_SWITCH = "power_switch"
+CONF_POWER_SENSOR = "power_sensor"
+# Power-off waits for: belt stopped, incline 0 and, with a power sensor, the plug
+# drawing less than this (the incline motor keeps lowering after it reports 0 %).
+POWER_IDLE_W = 10
+POWER_OFF_TIMEOUT = 90
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 CARD_FILE = Path(__file__).parent / "frontend" / "ftms-treadmill-card.js"
 CARD_URL = f"/{DOMAIN}/{CARD_FILE.name}"
@@ -117,9 +125,14 @@ class Treadmill:
         self._has_control = False
         self._can_control = False
         self._write_response = True
+        self._cache_cleared = False
         # Also at startup: only connect on an advertisement seen after setup, not on a
         # stale one from before Home Assistant (re)started.
         self._disconnected_at = monotonic_time_coarse()
+        self.power_switch: str | None = entry.options.get(CONF_POWER_SWITCH) or None
+        self.power_sensor: str | None = entry.options.get(CONF_POWER_SENSOR) or None
+        self.shutting_down = False
+        self.last_shutdown: str | None = None
         # Advertising nearby, so a command can connect on demand.
         self.in_range = bluetooth.async_address_present(hass, self.address, connectable=True)
 
@@ -182,12 +195,23 @@ class Treadmill:
                     device = bluetooth.async_ble_device_from_address(
                         self.hass, self.address, connectable=True
                     ) or device
+            char = client.services.get_characteristic(CONTROL_POINT)
+            if (char is None or client.services.get_characteristic(TREADMILL_DATA) is None) and not self._cache_cleared:
+                # A connection cut off during discovery can leave an incomplete cached
+                # GATT table (seen: control point missing). Rediscover once.
+                _LOGGER.debug(
+                    "%s: incomplete GATT table (%s characteristics), clearing cache",
+                    self.address, len(client.services.characteristics),
+                )
+                self._cache_cleared = True
+                await client.clear_cache()
+                await client.disconnect()
+                raise BleakError("Incomplete GATT services; cleared cache, reconnecting")
             try:
                 await self._read_ranges(client)
                 await self._read_device_info(client)
                 # The spec says write-with-response, but some treadmills (e.g. Wellfit
                 # TM029) only accept write-without-response: follow what it declares.
-                char = client.services.get_characteristic(CONTROL_POINT)
                 self._can_control = char is not None
                 self._write_response = char is None or "write" in char.properties
                 await client.start_notify(TREADMILL_DATA, self._on_data)
@@ -297,6 +321,86 @@ class Treadmill:
     async def stop(self) -> None:
         await self._command(b"\x08\x01")  # Stop or Pause: 0x01 = stop
 
+    # -- Power (smart plug) -------------------------------------------------
+
+    @property
+    def power_is_on(self) -> bool | None:
+        st = self.hass.states.get(self.power_switch) if self.power_switch else None
+        return None if st is None or st.state in ("unavailable", "unknown") else st.state == STATE_ON
+
+    def _plug_watts(self) -> float | None:
+        st = self.hass.states.get(self.power_sensor) if self.power_sensor else None
+        try:
+            return float(st.state) if st else None
+        except ValueError:
+            return None
+
+    def _idle(self) -> bool:
+        """Belt stopped, deck down and (with a power sensor) the motors quiet."""
+        if self.available and (self.data.get("speed", 0) > 0 or self.data.get("incline", 0) > 0):
+            return False
+        if self.power_sensor:
+            watts = self._plug_watts()
+            return watts is not None and watts < POWER_IDLE_W
+        return True
+
+    async def _switch_plug(self, service: str) -> None:
+        if not self.power_switch:
+            raise HomeAssistantError("No power switch configured for this treadmill")
+        await self.hass.services.async_call(
+            "homeassistant", service, {ATTR_ENTITY_ID: self.power_switch}, blocking=True
+        )
+
+    async def power_on(self) -> None:
+        if self.shutting_down:
+            raise HomeAssistantError("The treadmill is powering off")
+        await self._switch_plug("turn_on")
+
+    async def power_off(self) -> None:
+        """Stop the belt, wait until it is idle, then cut the power. Runs in the background."""
+        if self.shutting_down:
+            return
+        self.shutting_down = True
+        self._update_listeners()
+        try:
+            if self.available:
+                try:
+                    await self.stop()
+                except HomeAssistantError as err:
+                    _LOGGER.warning("Power-off: Stop failed (%s), waiting for the belt anyway", err)
+            try:
+                async with asyncio.timeout(POWER_OFF_TIMEOUT):
+                    while not self._idle():
+                        await asyncio.sleep(1)
+            except TimeoutError:
+                self.last_shutdown = "aborted: still moving"
+                _LOGGER.warning(
+                    "Power-off aborted: treadmill not idle after %s s (speed %s, incline %s, %s W)",
+                    POWER_OFF_TIMEOUT, self.data.get("speed"), self.data.get("incline"), self._plug_watts(),
+                )
+                return
+            await self._switch_plug("turn_off")
+            self.last_shutdown = "ok"
+        finally:
+            self.shutting_down = False
+            self._update_listeners()
+
+    @callback
+    def _power_changed(self, event: Event[EventStateChangedData]) -> None:
+        new = event.data["new_state"]
+        if event.data["entity_id"] == self.power_switch and new and new.state == "off":
+            # Unpowered: show it offline now instead of after Bluetooth's ~6 s
+            # supervision timeout, and wait for a fresh advertisement to reconnect.
+            self._disconnected_at = monotonic_time_coarse()
+            self.in_range = False
+            if (client := self._client) is not None:
+                # Drop it now; the disconnect call itself waits on the dead link.
+                self._client = None
+                self.entry.async_create_background_task(
+                    self.hass, client.disconnect(), f"{DOMAIN}_power_off_disconnect"
+                )
+        self._update_listeners()
+
     async def pause(self) -> None:
         await self._command(b"\x08\x02")  # Stop or Pause: 0x02 = pause
 
@@ -384,9 +488,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: TreadmillConfigEntry) ->
             hass, lambda _info: treadmill.set_in_range(False), address, connectable=True
         )
     )
+    if watched := [e for e in (treadmill.power_switch, treadmill.power_sensor) if e]:
+        entry.async_on_unload(
+            async_track_state_change_event(hass, watched, treadmill._power_changed)
+        )
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_create_background_task(hass, treadmill.try_connect(), f"{DOMAIN}_connect")
     return True
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: TreadmillConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: TreadmillConfigEntry) -> bool:

@@ -4,7 +4,9 @@
     "step": {
       "user": {
         "description": "Choose the treadmill to set up.",
-        "data": { "address": "Device" }
+        "data": {
+          "address": "Device"
+        }
       },
       "confirm": {
         "description": "Set up {name}? Close any treadmill app first: the treadmill accepts only one Bluetooth connection."
@@ -14,6 +16,22 @@
       "already_configured": "This treadmill is already configured.",
       "not_treadmill": "This fitness machine is not a treadmill.",
       "no_devices_found": "No Bluetooth FTMS treadmill found. Turn the treadmill on and try again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Treadmill power",
+        "description": "Optional: the smart plug the treadmill is powered from. Adds a Power switch to the treadmill; switching it off stops the belt and waits until the belt has stopped and the deck is down before cutting the power.",
+        "data": {
+          "power_switch": "Power switch",
+          "power_sensor": "Power sensor"
+        },
+        "data_description": {
+          "power_switch": "Plug, relay or any switch that powers the treadmill.",
+          "power_sensor": "The plug's power meter (W). Power-off then also waits until the treadmill draws under 10 W, so the incline motor has finished lowering the deck."
+        }
+      }
     }
   }
 }

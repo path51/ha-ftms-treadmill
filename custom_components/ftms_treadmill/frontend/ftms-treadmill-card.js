@@ -13,6 +13,17 @@ const KEYS = {
 const SEND_DELAY = 700;   // ms after the last +/- tap before the value is sent
 const PENDING_TTL = 6000; // ms to show a sent target before falling back to the live value
 
+// One color per person, in a fixed order (people sorted by name): a categorical palette
+// checked for color-blind separation, with steps chosen separately for light and dark.
+const PERSON_COLORS = {
+  light: ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"],
+  dark: ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"],
+};
+const personColor = (hass, i) => i < 0 ? "var(--disabled-text-color, #9e9e9e)"
+  : PERSON_COLORS[hass.themes?.darkMode ? "dark" : "light"][i % 8];
+const personNames = (hass) => Object.entries(hass.states)
+  .filter(([id]) => id.startsWith("person.")).map(([, s]) => s.attributes.friendly_name).sort();
+
 const num = (s) => {
   const v = s ? parseFloat(s.state) : NaN;
   return Number.isFinite(v) ? v : null;
@@ -85,7 +96,7 @@ const STYLE = `
   .watts { font-variant-numeric: tabular-nums; }
   .who { display: flex; align-items: center; gap: 4px; padding: 4px 10px 4px 6px; border-radius: 999px;
     font-size: .85em; background: var(--secondary-background-color); }
-  .who ha-icon { --mdc-icon-size: 18px; color: var(--primary-color); }
+  .who ha-icon { --mdc-icon-size: 18px; color: var(--secondary-text-color); }
 `;
 
 const metric = (k, label, gauge) => `
@@ -220,6 +231,7 @@ class FtmsTreadmillCard extends HTMLElement {
     const ps = st("person"), who = ps && !["unknown", "unavailable"].includes(ps.state) ? ps.state : "Who?";
     $("person-btn").hidden = !ps || (ps.attributes.options || []).length < 2;
     $("person-name").textContent = who;
+    $("person-btn").querySelector("ha-icon").style.color = personColor(hass, personNames(hass).indexOf(who));
     $("person-btn").setAttribute("aria-label", `Workout recorded for ${who}. Switch person`);
 
     // Speed and incline: live value, gauge, pending target.
@@ -372,10 +384,10 @@ const HISTORY_STYLE = `
   .tl { font-size: .75em; color: var(--secondary-text-color); }
   .chart { display: flex; align-items: flex-end; gap: 3px; height: 96px; }
   .col { flex: 1; height: 100%; display: flex; align-items: flex-end; }
-  .bar { width: 100%; min-height: 0; border-radius: 3px 3px 0 0; background: var(--primary-color); opacity: .85;
-    transition: height .4s; }
-  .bar.zero { height: 2px !important; background: var(--divider-color); opacity: 1; }
-  .col.today .bar:not(.zero) { opacity: 1; }
+  .stack { width: 100%; display: flex; flex-direction: column-reverse; gap: 2px; border-radius: 4px 4px 0 0;
+    overflow: hidden; transition: height .4s; }
+  .stack.zero { height: 2px !important; border-radius: 0; background: var(--divider-color); }
+  .seg-bar { min-height: 2px; }
   .axis { display: flex; gap: 3px; margin-top: 4px; font-size: .7em; color: var(--secondary-text-color); }
   .axis span { flex: 1; text-align: center; white-space: nowrap; overflow: visible; }
   .list { display: flex; flex-direction: column; }
@@ -389,9 +401,11 @@ const HISTORY_STYLE = `
   .warn { color: var(--error-color, #db4437); }
   .people { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
   .people button { padding: 4px 12px; border-radius: 999px; font-size: .85em; border: 1px solid var(--divider-color); }
-  .people button[aria-pressed="true"] { background: var(--primary-color); border-color: var(--primary-color);
-    color: var(--text-primary-color, #fff); }
-  .tag { padding: 0 8px; margin-left: 6px; border-radius: 999px; font-size: .8em; font-weight: 400;
+  .people button { display: flex; align-items: center; gap: 6px; }
+  .people button[aria-pressed="true"] { border-color: var(--primary-text-color); font-weight: 500;
+    background: var(--secondary-background-color); }
+  .sw { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .tag { display: inline-flex; align-items: center; gap: 5px; padding: 0 8px; margin-left: 6px; border-radius: 999px; font-size: .8em; font-weight: 400;
     background: var(--secondary-background-color); color: var(--secondary-text-color); }
 `;
 
@@ -568,10 +582,12 @@ class FtmsTreadmillHistoryCard extends HTMLElement {
     const keyOf = PERIODS[this._period].months ? monthKey : dayKey;
     // People: chips to filter by, unless the card is pinned to one with `person:`.
     const people = this._people(), pinned = !!this._config.person, multi = people.length > 1;
+    const color = (id) => personColor(this._hass, people.indexOf(id));
+    const swatch = (id) => `<span class="sw" style="background:${color(id)}"></span>`;
     $("people").hidden = pinned || !multi;
     $("people").innerHTML = [["all", "Everyone"], ...people.map((id) => [id, this._personName(id)]),
       ...(this._workouts.some((w) => !w.person) ? [["none", "Unassigned"]] : [])]
-      .map(([id, n]) => `<button data-who="${id}" aria-pressed="${id === this._who}">${n}</button>`).join("");
+      .map(([id, n]) => `<button data-who="${id}" aria-pressed="${id === this._who}">${id === "all" ? "" : swatch(id === "none" ? null : id)}${n}</button>`).join("");
     const mine = (w) => this._who === "all" || (this._who === "none" ? !w.person : w.person === this._who);
     const inPeriod = [];
     for (const w of this._workouts.filter(mine)) {
@@ -590,15 +606,18 @@ class FtmsTreadmillHistoryCard extends HTMLElement {
     }
     $("t-calories").hidden = !hasCalories;
 
-    // Chart.
+    // Chart: one bar segment per person, in the person's color.
+    const groups = this._who === "all" ? [...people, null] : [this._who === "none" ? null : this._who];
     const vals = buckets.map((b) => this._value(this._metric, b.list));
     const max = Math.max(...vals.map((v) => v[0]), 0);
-    const todayKey = keyOf(new Date());
     $("chart").innerHTML = buckets.map((b, i) => {
       const [v, text, unit] = vals[i];
-      const tip = `${b.title}: ${text} ${unit}`.trim();
-      return `<div class="col${b.key === todayKey ? " today" : ""}" title="${tip}">
-        <div class="bar${v ? "" : " zero"}" style="height:${max ? (v / max) * 100 : 0}%"></div></div>`;
+      const parts = groups.map((id) => [id, this._value(this._metric, b.list.filter((w) => (w.person || null) === id))])
+        .filter(([, pv]) => pv[0] > 0);
+      const tip = [`${b.title}: ${text} ${unit}`.trim(),
+        ...(groups.length > 1 ? parts.map(([id, pv]) => `${this._personName(id)}: ${pv[1]} ${pv[2]}`.trim()) : [])].join("\n");
+      return `<div class="col" title="${tip}"><div class="stack${v ? "" : " zero"}" style="height:${max ? (v / max) * 100 : 0}%">
+        ${parts.map(([id, pv]) => `<div class="seg-bar" style="flex:${pv[0]};background:${color(id)}"></div>`).join("")}</div></div>`;
     }).join("");
     const [, total, tunit] = this._value(this._metric, inPeriod);
     $("chart").setAttribute("aria-label", `${PERIODS[this._period].label}: ${total} ${tunit} in total`);
@@ -620,13 +639,13 @@ class FtmsTreadmillHistoryCard extends HTMLElement {
         .filter(Boolean).join(" · ");
       const dist = w.distance != null ? ` · ${(w.distance * u.perM).toFixed(2)} ${u.dist}` : "";
       const tag = !pinned && multi
-        ? `<button class="tag" data-start="${w.start}" title="Recorded for ${this._personName(w.person)}. Tap to change">${this._personName(w.person)}</button>`
+        ? `<button class="tag" data-start="${w.start}" title="Recorded for ${this._personName(w.person)}. Tap to change">${swatch(w.person || null)}${this._personName(w.person)}</button>`
         : "";
       return `<div class="row"><div class="when">${when(new Date(w.start))}${tag}</div>
         <div class="main">${fmtTime(w.duration)}${dist}</div>
         <div class="sub">${sub}</div><div class="sub r">${sub2}</div></div>`;
     }).join("") : `<div class="empty">No workouts this ${PERIODS[this._period].label.toLowerCase()}.
-      Workouts are recorded when the belt has run for at least a minute.</div>`;
+      Workouts are recorded when the belt has run for at least 2 minutes.</div>`;
   }
 }
 

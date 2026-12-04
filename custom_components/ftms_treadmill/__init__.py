@@ -47,7 +47,7 @@ POWER_OFF_TIMEOUT = 90
 # Workout history: a workout starts when the belt moves and ends when the treadmill
 # disconnects or the belt has been stopped this long; shorter ones are not kept.
 WORKOUT_IDLE_END = 300
-WORKOUT_MIN_TIME = 60
+WORKOUT_MIN_TIME = 120
 COUNTERS = ("distance", "energy", "elevation_gain")
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 CARD_FILE = Path(__file__).parent / "frontend" / "ftms-treadmill-card.js"

@@ -47,7 +47,7 @@ entities:                  # override any entity the card picks
 ## Workout history
 
 Every workout is recorded: it starts when the belt moves and ends when the treadmill
-disconnects or the belt has been stopped for 5 minutes; workouts under a minute of belt
+disconnects or the belt has been stopped for 5 minutes; workouts under 2 minutes of belt
 movement are not kept. Each records start and end time, moving time, distance, calories,
 elevation gain, average and top speed, top incline and average heart rate (fields the
 treadmill does not send are left empty). The **Workouts** sensor counts them and carries

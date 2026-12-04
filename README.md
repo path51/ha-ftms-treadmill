@@ -49,7 +49,8 @@ entities:                  # override any entity the card picks
 Every workout is recorded: it starts when the belt moves and ends when the treadmill
 disconnects or the belt has been stopped for 5 minutes; workouts under 2 minutes of belt
 movement are not kept. Each records start and end time, moving time, distance, calories,
-elevation gain, lowest, average and top speed and incline, and average heart rate (fields the
+elevation gain, lowest (held for 30 s or more), average and top speed and incline, and
+average heart rate (fields the
 treadmill does not send are left empty). The **Workouts** sensor counts them and carries
 the latest one in its attributes, e.g. for a notification when a workout ends.
 

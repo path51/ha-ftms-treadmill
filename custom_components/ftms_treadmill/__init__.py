@@ -48,6 +48,9 @@ POWER_OFF_TIMEOUT = 90
 # disconnects or the belt has been stopped this long; shorter ones are not kept.
 WORKOUT_IDLE_END = 300
 WORKOUT_MIN_TIME = 120
+# Lowest speed and incline count only values held for this long in total: the belt starts
+# and stops through its minimum speed, and the deck moves at the start and end.
+WORKOUT_MIN_HELD = 30
 COUNTERS = ("distance", "energy", "elevation_gain")
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 CARD_FILE = Path(__file__).parent / "frontend" / "ftms-treadmill-card.js"
@@ -130,7 +133,7 @@ class Workout:
         self.last = {k: data[k] for k in COUNTERS if k in data}
         self.totals = dict.fromkeys(COUNTERS, 0.0)
         self.max_speed = self.max_incline = 0.0
-        self.min_speed = self.min_incline = float("inf")
+        self.held: dict[str, dict[float, float]] = {"speed": {}, "incline": {}}  # value: seconds
         self.incline_time = 0.0  # incline × seconds, for the time-weighted average
         self.hr: list[float] = []
 
@@ -143,8 +146,9 @@ class Workout:
             self.incline_time += incline * dt
             self.last_moving = now
             self.end = when
-            self.min_speed, self.max_speed = min(self.min_speed, speed), max(self.max_speed, speed)
-            self.min_incline, self.max_incline = min(self.min_incline, incline), max(self.max_incline, incline)
+            self.max_speed, self.max_incline = max(self.max_speed, speed), max(self.max_incline, incline)
+            for k, v in (("speed", speed), ("incline", incline)):
+                self.held[k][v] = self.held[k].get(v, 0) + dt
             if data.get("heart_rate"):
                 self.hr.append(data["heart_rate"])
         self.seen = now
@@ -157,6 +161,9 @@ class Workout:
     def summary(self) -> dict[str, float | str | None]:
         # None for counters this treadmill does not report.
         total = lambda k, nd=None: round(self.totals[k], nd) if k in self.last else None
+        lowest = lambda k: min(
+            [v for v, t in self.held[k].items() if t >= WORKOUT_MIN_HELD] or self.held[k] or [0]
+        )
         return {
             "start": self.start.isoformat(),
             "end": self.end.isoformat(),
@@ -164,10 +171,11 @@ class Workout:
             "distance": total("distance"),
             "calories": total("energy"),
             "elevation_gain": total("elevation_gain", 1),
-            "min_speed": round(self.min_speed, 2),
-            "average_speed": round(self.totals["distance"] / self.moving * 3.6, 2),
+            "min_speed": round(lowest("speed"), 2),
+            # Time-weighted like min and max (the distance counter lags the belt speed).
+            "average_speed": round(sum(v * t for v, t in self.held["speed"].items()) / self.moving, 2),
             "max_speed": round(self.max_speed, 2),
-            "min_incline": round(self.min_incline, 1),
+            "min_incline": round(lowest("incline"), 1),
             "average_incline": round(self.incline_time / self.moving, 1),
             "max_incline": round(self.max_incline, 1),
             "average_heart_rate": round(sum(self.hr) / len(self.hr)) if self.hr else None,

@@ -37,8 +37,28 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     async_add_entities(
-        TreadmillSensor(entry.runtime_data, *s) for s in SENSORS
+        [*(TreadmillSensor(entry.runtime_data, *s) for s in SENSORS),
+         WorkoutsSensor(entry.runtime_data, "workouts", "Workouts")]
     )
+
+
+class WorkoutsSensor(TreadmillEntity, SensorEntity):
+    """Number of recorded workouts; the last one in the attributes."""
+
+    _attr_icon = "mdi:history"
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self) -> int:
+        return len(self._treadmill.workouts)
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        return self._treadmill.workouts[-1] if self._treadmill.workouts else None
 
 
 class TreadmillSensor(TreadmillEntity, SensorEntity):

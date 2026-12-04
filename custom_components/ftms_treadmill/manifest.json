@@ -10,6 +10,9 @@
   "codeowners": [
     "@path51"
   ],
+  "after_dependencies": [
+    "recorder"
+  ],
   "config_flow": true,
   "dependencies": [
     "bluetooth_adapters",
@@ -20,5 +23,5 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/path51/ha-ftms-treadmill/issues",
   "requirements": [],
-  "version": "0.5.1"
+  "version": "0.6.0"
 }

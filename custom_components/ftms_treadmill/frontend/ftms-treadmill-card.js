@@ -8,6 +8,7 @@ const KEYS = {
   number: ["target_speed", "target_incline"],
   button: ["start", "stop", "pause", "reset"],
   switch: ["power"],  // stored as power_switch: "power" is also a sensor
+  select: ["person"],
 };
 const SEND_DELAY = 700;   // ms after the last +/- tap before the value is sent
 const PENDING_TTL = 6000; // ms to show a sent target before falling back to the live value
@@ -82,6 +83,9 @@ const STYLE = `
   .pwr.busy { animation: pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .45; } }
   .watts { font-variant-numeric: tabular-nums; }
+  .who { display: flex; align-items: center; gap: 4px; padding: 4px 10px 4px 6px; border-radius: 999px;
+    font-size: .85em; background: var(--secondary-background-color); }
+  .who ha-icon { --mdc-icon-size: 18px; color: var(--primary-color); }
 `;
 
 const metric = (k, label, gauge) => `
@@ -143,6 +147,7 @@ class FtmsTreadmillCard extends HTMLElement {
         <div class="head">
           <ha-icon icon="mdi:treadmill"></ha-icon>
           <div class="name" id="name"></div>
+          <button class="who" id="person-btn"><ha-icon icon="mdi:account"></ha-icon><span id="person-name"></span></button>
           <div class="status" id="status" aria-live="polite"><span class="dot"></span><span id="status-text"></span><span class="watts" id="watts"></span></div>
           <button class="pwr" id="power-btn" role="switch" aria-label="Treadmill power"><ha-icon icon="mdi:power"></ha-icon></button>
         </div>
@@ -167,6 +172,9 @@ class FtmsTreadmillCard extends HTMLElement {
     }
     for (const b of KEYS.button) this._el(`${b}-btn`).addEventListener("click", () => this._press(b));
     this._el("power-btn").addEventListener("click", () => this._togglePower());
+    this._el("person-btn").addEventListener("click", () => this._hass
+      .callService("select", "select_next", { entity_id: this._ents.person, cycle: true })
+      .catch((err) => this._notify(err)));
   }
 
   set hass(hass) {
@@ -207,6 +215,12 @@ class FtmsTreadmillCard extends HTMLElement {
     pbtn.setAttribute("aria-checked", String(plugOn));
     pbtn.title = shutting ? "Powering off: waiting for the belt and deck to stop"
       : plugOn ? "Power off (stops the belt first)" : "Power on";
+
+    // Who is walking: workouts are recorded for this person. Tap for the next one.
+    const ps = st("person"), who = ps && !["unknown", "unavailable"].includes(ps.state) ? ps.state : "Who?";
+    $("person-btn").hidden = !ps || (ps.attributes.options || []).length < 2;
+    $("person-name").textContent = who;
+    $("person-btn").setAttribute("aria-label", `Workout recorded for ${who}. Switch person`);
 
     // Speed and incline: live value, gauge, pending target.
     const speedNum = st("target_speed"), inclineNum = st("target_incline");
@@ -320,6 +334,307 @@ window.customCards.push({
   type: "ftms-treadmill-card",
   name: "FTMS Treadmill",
   description: "Live speed, incline and workout stats with treadmill and power controls.",
+  preview: false,
+  documentationURL: "https://github.com/path51/ha-ftms-treadmill",
+});
+
+// ---------------------------------------------------------------------------
+// Workout history card: `type: custom:ftms-treadmill-history-card`.
+// Workouts are recorded by the integration; this card reads them over the websocket API
+// and refetches whenever the treadmill's Workouts sensor changes.
+
+const PERIODS = {
+  week: { label: "Week", days: 7 },
+  month: { label: "Month", days: 30 },
+  year: { label: "Year", months: 12 },
+};
+const MAX_ROWS = 5;
+
+const HISTORY_STYLE = `
+  :host { display: block; }
+  [hidden] { display: none !important; }
+  ha-card { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+  .head { display: flex; align-items: center; gap: 10px; }
+  .head > ha-icon { color: var(--primary-color); }
+  .name { flex: 1; font-size: 1.15em; font-weight: 500; }
+  button { font: inherit; color: inherit; border: none; background: none; cursor: pointer; padding: 0; }
+  button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+  .seg { display: flex; padding: 3px; border-radius: 999px; background: var(--secondary-background-color); }
+  .seg button { padding: 4px 12px; border-radius: 999px; font-size: .85em; color: var(--secondary-text-color); }
+  .seg button[aria-pressed="true"] { background: var(--card-background-color); color: var(--primary-text-color);
+    font-weight: 500; box-shadow: 0 1px 2px rgba(0,0,0,.15); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(72px, 1fr)); gap: 8px; }
+  .tile { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 10px 6px;
+    border-radius: 14px; background: var(--secondary-background-color); border: 2px solid transparent; }
+  .tile[aria-pressed="true"] { border-color: var(--primary-color); }
+  .tv { font-size: 1.3em; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .tu { font-size: .7em; margin-left: 2px; color: var(--secondary-text-color); }
+  .tl { font-size: .75em; color: var(--secondary-text-color); }
+  .chart { display: flex; align-items: flex-end; gap: 3px; height: 96px; }
+  .col { flex: 1; height: 100%; display: flex; align-items: flex-end; }
+  .bar { width: 100%; min-height: 0; border-radius: 3px 3px 0 0; background: var(--primary-color); opacity: .85;
+    transition: height .4s; }
+  .bar.zero { height: 2px !important; background: var(--divider-color); opacity: 1; }
+  .col.today .bar:not(.zero) { opacity: 1; }
+  .axis { display: flex; gap: 3px; margin-top: 4px; font-size: .7em; color: var(--secondary-text-color); }
+  .axis span { flex: 1; text-align: center; white-space: nowrap; overflow: visible; }
+  .list { display: flex; flex-direction: column; }
+  .row { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 10px 0;
+    border-top: 1px solid var(--divider-color); }
+  .when { font-weight: 500; }
+  .main { text-align: right; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .sub { font-size: .85em; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+  .sub.r { text-align: right; }
+  .empty { padding: 16px 0 4px; text-align: center; color: var(--secondary-text-color); }
+  .warn { color: var(--error-color, #db4437); }
+  .people { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .people button { padding: 4px 12px; border-radius: 999px; font-size: .85em; border: 1px solid var(--divider-color); }
+  .people button[aria-pressed="true"] { background: var(--primary-color); border-color: var(--primary-color);
+    color: var(--text-primary-color, #fff); }
+  .tag { padding: 0 8px; margin-left: 6px; border-radius: 999px; font-size: .8em; font-weight: 400;
+    background: var(--secondary-background-color); color: var(--secondary-text-color); }
+`;
+
+const dayKey = (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+const monthKey = (d) => `${d.getFullYear()}-${d.getMonth()}`;
+
+class FtmsTreadmillHistoryCard extends HTMLElement {
+  static getStubConfig() { return {}; }
+
+  setConfig(config) {
+    this._config = config || {};
+    this._period = PERIODS[this._config.period] ? this._config.period : "week";
+    this._metric = "distance";
+    this._who = this._config.person || "all";
+    this._ents = undefined;
+    this._fetched = undefined;
+    if (this._hass) this.hass = this._hass;
+  }
+
+  getCardSize() { return 7; }
+  getGridOptions() { return { columns: 12, min_columns: 6, rows: "auto" }; }
+
+  _resolve(hass) {
+    let device = this._config.device_id, counter;
+    for (const [id, e] of Object.entries(hass.entities || {})) {
+      if (e.platform !== PLATFORM || (device && e.device_id !== device)) continue;
+      device = e.device_id;
+      if (id.startsWith("sensor.") && id.endsWith("_workouts")) counter = id;
+    }
+    return device ? { device, counter } : null;
+  }
+
+  _build() {
+    const root = this.attachShadow({ mode: "open" });
+    const seg = Object.entries(PERIODS).map(([k, p]) => `<button data-p="${k}">${p.label}</button>`).join("");
+    const tile = (k, label) => `<button class="tile" data-m="${k}" id="t-${k}">
+      <span class="tv"><span id="${k}-v">–</span><span class="tu" id="${k}-u"></span></span><span class="tl">${label}</span></button>`;
+    root.innerHTML = `<style>${HISTORY_STYLE}</style>
+      <ha-card>
+        <div class="head">
+          <ha-icon icon="mdi:history"></ha-icon>
+          <div class="name" id="name"></div>
+          <div class="seg" role="group" aria-label="Period">${seg}</div>
+        </div>
+        <div class="warn" id="warn" hidden></div>
+        <div id="body">
+          <div class="people" id="people" role="group" aria-label="Person"></div>
+          <div class="tiles" role="group" aria-label="Chart metric">
+            ${tile("count", "Workouts")}${tile("duration", "Time")}${tile("distance", "Distance")}${tile("calories", "Calories")}
+          </div>
+          <div style="margin-top:16px">
+            <div class="chart" id="chart" role="img"></div>
+            <div class="axis" id="axis" aria-hidden="true"></div>
+          </div>
+          <div class="list" id="list" style="margin-top:12px"></div>
+        </div>
+      </ha-card>`;
+    this._el = (id) => root.getElementById(id);
+    root.querySelectorAll("[data-p]").forEach((b) => b.addEventListener("click", () => {
+      this._period = b.dataset.p; this._render();
+    }));
+    root.querySelectorAll("[data-m]").forEach((b) => b.addEventListener("click", () => {
+      this._metric = b.dataset.m; this._render();
+    }));
+    this._el("people").addEventListener("click", (ev) => {
+      const b = ev.target.closest("[data-who]");
+      if (b) { this._who = b.dataset.who; this._render(); }
+    });
+    this._el("list").addEventListener("click", (ev) => {
+      const b = ev.target.closest("[data-start]");
+      if (b) this._reassign(b.dataset.start);
+    });
+  }
+
+  // Person entity ids, sorted by name; the names of people since removed stay readable.
+  _people() {
+    const ids = new Set(Object.keys(this._hass.states).filter((id) => id.startsWith("person.")));
+    for (const w of this._workouts || []) if (w.person) ids.add(w.person);
+    return [...ids].sort((a, b) => this._personName(a).localeCompare(this._personName(b)));
+  }
+
+  _personName(id) {
+    return id ? this._hass.states[id]?.attributes.friendly_name || id.slice(7) : "Unassigned";
+  }
+
+  // Tap a workout's person tag to give it to the next person (fixes a forgotten switch).
+  async _reassign(start) {
+    const w = this._workouts.find((x) => x.start === start), people = this._people();
+    if (!w || !people.length) return;
+    const person = people[(people.indexOf(w.person) + 1) % people.length];
+    try {
+      Object.assign(w, await this._hass.callWS({ type: `${PLATFORM}/workouts/assign`, device_id: this._ents.device, start, person }));
+      this._render();
+    } catch (err) {
+      this.dispatchEvent(new CustomEvent("hass-notification", {
+        detail: { message: err?.message || String(err) }, bubbles: true, composed: true }));
+    }
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._config) return;
+    if (!this.shadowRoot) this._build();
+    if (this._ents === undefined) this._ents = this._resolve(hass);
+    const e = this._ents;
+    this._el("name").textContent = this._config.name || "Workout history";
+    if (!e) return this._warn("No FTMS Treadmill found. Set up the FTMS Treadmill integration, or set device_id in the card configuration.");
+    // Refetch when the Workouts sensor changes (a workout was just recorded).
+    const marker = e.counter ? hass.states[e.counter]?.state : "static";
+    if (marker !== this._fetched) {
+      this._fetched = marker;
+      hass.callWS({ type: `${PLATFORM}/workouts`, device_id: e.device })
+        .then((w) => { this._workouts = w; this._warn(""); this._render(); })
+        .catch((err) => this._warn(`Could not load workouts: ${err.message || err.code || err}`));
+    }
+  }
+
+  _warn(msg) {
+    this._el("warn").textContent = msg;
+    this._el("warn").hidden = !msg;
+    this._el("body").hidden = !!msg;
+  }
+
+  _units() {
+    const us = this._hass.config?.unit_system?.length === "mi";
+    return us ? { dist: "mi", perM: 1 / 1609.344, speed: "mph", perKmh: 1 / 1.609344 }
+      : { dist: "km", perM: 1 / 1000, speed: "km/h", perKmh: 1 };
+  }
+
+  // Value of one metric over a list of workouts, plus its display text and unit.
+  _value(metric, list) {
+    const u = this._units();
+    const sum = (k) => list.reduce((a, w) => a + (w[k] || 0), 0);
+    switch (metric) {
+      case "count": return [list.length, String(list.length), ""];
+      case "duration": {
+        const s = sum("duration");
+        return [s, s >= 3600 ? (s / 3600).toFixed(1) : String(Math.round(s / 60)), s >= 3600 ? "h" : "min"];
+      }
+      case "distance": {
+        const v = sum("distance") * u.perM;
+        return [v, v.toFixed(v >= 100 ? 0 : 1), u.dist];
+      }
+      case "calories": { const v = sum("calories"); return [v, String(Math.round(v)), "kcal"]; }
+    }
+  }
+
+  // Buckets for the chart: one per day (week, month) or month (year), oldest first.
+  _buckets() {
+    const p = PERIODS[this._period], now = new Date(), out = [];
+    if (p.months) {
+      for (let i = p.months - 1; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        out.push({ key: monthKey(d), date: d, list: [],
+          label: d.toLocaleDateString(undefined, { month: "narrow" }),
+          title: d.toLocaleDateString(undefined, { month: "long", year: "numeric" }) });
+      }
+    } else {
+      for (let i = p.days - 1; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+        out.push({ key: dayKey(d), date: d, list: [],
+          label: p.days <= 7 ? d.toLocaleDateString(undefined, { weekday: "narrow" })
+            : (i % 5 === 0 ? String(d.getDate()) : ""),
+          title: d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }) });
+      }
+    }
+    return out;
+  }
+
+  _render() {
+    if (!this._workouts || !this.shadowRoot) return;
+    const $ = this._el, u = this._units();
+    const buckets = this._buckets(), byKey = new Map(buckets.map((b) => [b.key, b]));
+    const keyOf = PERIODS[this._period].months ? monthKey : dayKey;
+    // People: chips to filter by, unless the card is pinned to one with `person:`.
+    const people = this._people(), pinned = !!this._config.person, multi = people.length > 1;
+    $("people").hidden = pinned || !multi;
+    $("people").innerHTML = [["all", "Everyone"], ...people.map((id) => [id, this._personName(id)]),
+      ...(this._workouts.some((w) => !w.person) ? [["none", "Unassigned"]] : [])]
+      .map(([id, n]) => `<button data-who="${id}" aria-pressed="${id === this._who}">${n}</button>`).join("");
+    const mine = (w) => this._who === "all" || (this._who === "none" ? !w.person : w.person === this._who);
+    const inPeriod = [];
+    for (const w of this._workouts.filter(mine)) {
+      const b = byKey.get(keyOf(new Date(w.start)));
+      if (b) { b.list.push(w); inPeriod.push(w); }
+    }
+    const hasCalories = this._workouts.some((w) => w.calories);
+    if (this._metric === "calories" && !hasCalories) this._metric = "distance";
+
+    this.shadowRoot.querySelectorAll("[data-p]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.p === this._period)));
+    for (const m of ["count", "duration", "distance", "calories"]) {
+      const [, text, unit] = this._value(m, inPeriod);
+      $(`${m}-v`).textContent = text;
+      $(`${m}-u`).textContent = unit;
+      $(`t-${m}`).setAttribute("aria-pressed", String(m === this._metric));
+    }
+    $("t-calories").hidden = !hasCalories;
+
+    // Chart.
+    const vals = buckets.map((b) => this._value(this._metric, b.list));
+    const max = Math.max(...vals.map((v) => v[0]), 0);
+    const todayKey = keyOf(new Date());
+    $("chart").innerHTML = buckets.map((b, i) => {
+      const [v, text, unit] = vals[i];
+      const tip = `${b.title}: ${text} ${unit}`.trim();
+      return `<div class="col${b.key === todayKey ? " today" : ""}" title="${tip}">
+        <div class="bar${v ? "" : " zero"}" style="height:${max ? (v / max) * 100 : 0}%"></div></div>`;
+    }).join("");
+    const [, total, tunit] = this._value(this._metric, inPeriod);
+    $("chart").setAttribute("aria-label", `${PERIODS[this._period].label}: ${total} ${tunit} in total`);
+    $("axis").innerHTML = buckets.map((b) => `<span>${b.label}</span>`).join("");
+
+    // Recent workouts in the period, newest first.
+    const rows = inPeriod.slice(-(this._config.max_rows ?? MAX_ROWS)).reverse();
+    const today = new Date(), yest = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+    const when = (d) => {
+      const t = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+      if (dayKey(d) === dayKey(today)) return `Today, ${t}`;
+      if (dayKey(d) === dayKey(yest)) return `Yesterday, ${t}`;
+      return `${d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}, ${t}`;
+    };
+    $("list").innerHTML = rows.length ? rows.map((w) => {
+      const sub = [w.average_speed != null && `${(w.average_speed * u.perKmh).toFixed(1)} ${u.speed} avg`,
+        w.max_incline && `${+w.max_incline.toFixed(1)}% max incline`].filter(Boolean).join(" · ");
+      const sub2 = [w.calories && `${w.calories} kcal`, w.average_heart_rate && `${w.average_heart_rate} bpm`]
+        .filter(Boolean).join(" · ");
+      const dist = w.distance != null ? ` · ${(w.distance * u.perM).toFixed(2)} ${u.dist}` : "";
+      const tag = !pinned && multi
+        ? `<button class="tag" data-start="${w.start}" title="Recorded for ${this._personName(w.person)}. Tap to change">${this._personName(w.person)}</button>`
+        : "";
+      return `<div class="row"><div class="when">${when(new Date(w.start))}${tag}</div>
+        <div class="main">${fmtTime(w.duration)}${dist}</div>
+        <div class="sub">${sub}</div><div class="sub r">${sub2}</div></div>`;
+    }).join("") : `<div class="empty">No workouts this ${PERIODS[this._period].label.toLowerCase()}.
+      Workouts are recorded when the belt has run for at least a minute.</div>`;
+  }
+}
+
+customElements.define("ftms-treadmill-history-card", FtmsTreadmillHistoryCard);
+window.customCards.push({
+  type: "ftms-treadmill-history-card",
+  name: "FTMS Treadmill history",
+  description: "Workout history: totals and a chart per week, month or year, and recent workouts.",
   preview: false,
   documentationURL: "https://github.com/path51/ha-ftms-treadmill",
 });

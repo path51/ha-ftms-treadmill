@@ -14,6 +14,8 @@ Tested on the **Wellfit TM029**. Other FTMS treadmills should work; reports are 
 | Numbers | Target speed, target incline (limits come from the treadmill) |
 | Buttons | Start, stop, pause, reset |
 | Switch | Power (only with a power switch configured, see below) |
+| Sensor | Workouts: number of recorded workouts, the latest in its attributes |
+| Select | Person: who is on the treadmill; workouts are recorded for them |
 
 Sensors only update for the fields your treadmill sends; others stay `unknown`.
 The target speed control uses mph when Home Assistant's unit system is US customary,
@@ -40,6 +42,39 @@ name: Treadmill            # header title (default: device name)
 device_id: 0123abcd...     # pick a treadmill when you have more than one
 entities:                  # override any entity the card picks
   speed: sensor.my_treadmill_speed
+```
+
+## Workout history
+
+Every workout is recorded: it starts when the belt moves and ends when the treadmill
+disconnects or the belt has been stopped for 5 minutes; workouts under a minute of belt
+movement are not kept. Each records start and end time, moving time, distance, calories,
+elevation gain, average and top speed, top incline and average heart rate (fields the
+treadmill does not send are left empty). The **Workouts** sensor counts them and carries
+the latest one in its attributes, e.g. for a notification when a workout ends.
+
+**Two or more people:** the treadmill has a **Person** select listing the people in
+*Settings → People* (add a person without a login for anyone who has no account).
+Workouts are recorded for whoever is selected when the workout ends. Pick the person on
+the treadmill card (tap the name to switch) or from an automation, e.g. one remote
+button per person. If someone forgot to switch, tap the name on the workout in the
+history card to give it to the next person.
+
+On first start after installing or updating, past workouts are rebuilt from the
+sensors' recorded history (as far back as the recorder keeps it, 10 days by default).
+An admin can remove one, e.g. a test run, with the websocket command
+`{"type": "ftms_treadmill/workouts/delete", "device_id": ..., "start": ...}`.
+
+The history card shows totals and a bar chart for the last week, month or year (tap a
+total to chart it) and the latest workouts:
+
+```yaml
+type: custom:ftms-treadmill-history-card
+name: Workout history      # header title
+period: week               # week, month or year shown first
+max_rows: 5                # recent workouts listed
+person: person.alex        # only this person's workouts (default: everyone, with a filter)
+device_id: 0123abcd...     # pick a treadmill when you have more than one
 ```
 
 ## Install

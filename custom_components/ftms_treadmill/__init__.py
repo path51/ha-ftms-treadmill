@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
+from functools import partial
 import hashlib
 import logging
 from pathlib import Path
@@ -13,24 +14,28 @@ from bleak import BleakClient
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from bluetooth_data_tools import monotonic_time_coarse
+import voluptuous as vol
 
-from homeassistant.components import bluetooth
+from homeassistant.components import bluetooth, websocket_api
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import ATTR_ENTITY_ID, STATE_ON, Platform
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers import config_validation as cv, device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import DistanceConverter, SpeedConverter
 
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "ftms_treadmill"
-PLATFORMS = [Platform.BUTTON, Platform.NUMBER, Platform.SENSOR, Platform.SWITCH]
+PLATFORMS = [Platform.BUTTON, Platform.NUMBER, Platform.SELECT, Platform.SENSOR, Platform.SWITCH]
 
 # Options: the smart plug the treadmill is powered from, and its power meter.
 CONF_POWER_SWITCH = "power_switch"
@@ -39,6 +44,11 @@ CONF_POWER_SENSOR = "power_sensor"
 # drawing less than this (the incline motor keeps lowering after it reports 0 %).
 POWER_IDLE_W = 10
 POWER_OFF_TIMEOUT = 90
+# Workout history: a workout starts when the belt moves and ends when the treadmill
+# disconnects or the belt has been stopped this long; shorter ones are not kept.
+WORKOUT_IDLE_END = 300
+WORKOUT_MIN_TIME = 60
+COUNTERS = ("distance", "energy", "elevation_gain")
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 CARD_FILE = Path(__file__).parent / "frontend" / "ftms-treadmill-card.js"
 CARD_URL = f"/{DOMAIN}/{CARD_FILE.name}"
@@ -105,6 +115,112 @@ def parse_treadmill_data(d: bytes) -> dict[str, float]:
     return out
 
 
+class Workout:
+    """Sums one workout from treadmill data.
+
+    Counters are added up from their increments: the treadmill zeroes them a few seconds
+    after it stops, and sometimes mid-run (seen: elapsed time), so their last value is not
+    the workout's total. Moving time is measured here for the same reason.
+    """
+
+    def __init__(self, data: dict[str, float], now: float, when: datetime) -> None:
+        self.start = self.end = when
+        self.seen = self.last_moving = now
+        self.moving = 0.0
+        self.last = {k: data[k] for k in COUNTERS if k in data}
+        self.totals = dict.fromkeys(COUNTERS, 0.0)
+        self.max_speed = self.max_incline = 0.0
+        self.hr: list[float] = []
+
+    def update(self, data: dict[str, float], now: float, when: datetime) -> None:
+        speed = data.get("speed", 0)
+        if speed > 0:
+            self.moving += min(now - self.seen, 5)  # a gap in notifications is not movement
+            self.last_moving = now
+            self.end = when
+            self.max_speed = max(self.max_speed, speed)
+            self.max_incline = max(self.max_incline, data.get("incline", 0))
+            if data.get("heart_rate"):
+                self.hr.append(data["heart_rate"])
+        self.seen = now
+        for k in COUNTERS:
+            if k in data:
+                prev = self.last.get(k, 0)
+                self.totals[k] += data[k] - prev if data[k] >= prev else data[k]
+                self.last[k] = data[k]
+
+    def summary(self) -> dict[str, float | str | None]:
+        # None for counters this treadmill does not report.
+        total = lambda k, nd=None: round(self.totals[k], nd) if k in self.last else None
+        return {
+            "start": self.start.isoformat(),
+            "end": self.end.isoformat(),
+            "duration": round(self.moving),
+            "distance": total("distance"),
+            "calories": total("energy"),
+            "elevation_gain": total("elevation_gain", 1),
+            "average_speed": round(self.totals["distance"] / self.moving * 3.6, 2),
+            "max_speed": round(self.max_speed, 2),
+            "max_incline": round(self.max_incline, 1),
+            "average_heart_rate": round(sum(self.hr) / len(self.hr)) if self.hr else None,
+        }
+
+
+def track_workout(
+    w: Workout | None, data: dict[str, float], now: float, when: datetime
+) -> tuple[Workout | None, Workout | None]:
+    """Feed one sample; returns the workout in progress and one that just ended."""
+    if w is None:
+        return (Workout(data, now, when) if data.get("speed", 0) > 0 else None), None
+    w.update(data, now, when)
+    return (None, w) if now - w.last_moving > WORKOUT_IDLE_END else (w, None)
+
+
+# Recorded sensor states are in display units; workouts use the treadmill's own.
+HISTORY_KEYS = {
+    "speed": (SpeedConverter, "km/h"),
+    "incline": None,
+    "distance": (DistanceConverter, "m"),
+    "energy": None,
+    "elevation_gain": (DistanceConverter, "m"),
+    "heart_rate": None,
+}
+
+
+def workouts_from_history(states: dict[str, list], keys: dict[str, str]) -> list[Workout]:
+    """Replay recorded sensor states (entity id -> states, keys: entity id -> data key)."""
+    events = sorted(
+        ((st.last_updated, keys[eid], st) for eid, sts in states.items() for st in sts),
+        key=lambda e: e[0],
+    )
+    found: list[Workout] = []
+    data: dict[str, float] = {}
+    w: Workout | None = None
+    t = events[0][0] if events else None
+    for when, key, st in events:
+        # Step through each second of movement, as live notifications would.
+        while data.get("speed", 0) > 0 and t < when:
+            w, done = track_workout(w, data, t.timestamp(), t)
+            found += [done] if done else []
+            t += timedelta(seconds=1)
+        t = when
+        if st.state == "unavailable":  # disconnected: the workout ends
+            data.clear()
+            found += [w] if w else []
+            w = None
+            continue
+        try:
+            value = float(st.state)
+        except ValueError:
+            continue
+        if conv := HISTORY_KEYS[key]:
+            value = conv[0].convert(value, st.attributes.get("unit_of_measurement", conv[1]), conv[1])
+        data[key] = value
+        w, done = track_workout(w, data, when.timestamp(), when)
+        found += [done] if done else []
+    return [x for x in [*found, w] if x and x.moving >= WORKOUT_MIN_TIME]
+
+
 class Treadmill:
     """Holds the BLE connection to one treadmill."""
 
@@ -135,6 +251,57 @@ class Treadmill:
         self.last_shutdown: str | None = None
         # Advertising nearby, so a command can connect on demand.
         self.in_range = bluetooth.async_address_present(hass, self.address, connectable=True)
+        self.workouts: list[dict] = []
+        # Who is on the treadmill: a person entity id, set by the Person select.
+        self.person: str | None = None
+        self._workout: Workout | None = None
+        self._store: Store[list[dict]] = Store(
+            hass, 1, f"{DOMAIN}.workouts_{self.address.replace(':', '').lower()}"
+        )
+
+    async def load_workouts(self) -> None:
+        workouts = await self._store.async_load()
+        if workouts is None:  # first start: recover what the recorder still holds
+            workouts = [{**w.summary(), "person": None} for w in await self._recorded_workouts()]
+            self._store.async_delay_save(lambda: self.workouts, 1)
+        self.workouts = workouts
+
+    async def _recorded_workouts(self) -> list[Workout]:
+        if "recorder" not in self.hass.config.components:
+            return []
+        from homeassistant.components.recorder import get_instance, history  # noqa: PLC0415
+
+        reg = er.async_get(self.hass)
+        keys = {
+            eid: k for k in HISTORY_KEYS
+            if (eid := reg.async_get_entity_id("sensor", DOMAIN, f"{self.address}_{k}"))
+        }
+        if "speed" not in keys.values():
+            return []
+        states = await get_instance(self.hass).async_add_executor_job(
+            partial(
+                history.get_significant_states, self.hass, dt_util.utcnow() - timedelta(days=30),
+                None, list(keys), significant_changes_only=False,
+            )
+        )
+        return await self.hass.async_add_executor_job(workouts_from_history, states, keys)
+
+    def _track_workout(self) -> None:
+        self._workout, done = track_workout(
+            self._workout, self.data, monotonic_time_coarse(), dt_util.utcnow()
+        )
+        if done:
+            self._end_workout(done)
+
+    def _end_workout(self, w: Workout | None = None) -> None:
+        if w is None:
+            w, self._workout = self._workout, None
+        if w is not None and w.moving >= WORKOUT_MIN_TIME:
+            self.workouts.append({**w.summary(), "person": self.person})
+            self.save_workouts()
+
+    def save_workouts(self) -> None:
+        self._store.async_delay_save(lambda: self.workouts, 1)
 
     @property
     def available(self) -> bool:
@@ -267,6 +434,7 @@ class Treadmill:
         _LOGGER.debug("Disconnected from %s", self.address)
         self._disconnected_at = monotonic_time_coarse()
         self._client = None
+        self._end_workout()
         self._update_listeners()
 
     def _on_data(self, _char, data: bytearray) -> None:
@@ -275,6 +443,7 @@ class Treadmill:
         except ValueError as err:
             _LOGGER.warning("%s", err)
             return
+        self._track_workout()
         self._update_listeners()
 
     def _on_control_point(self, _char, data: bytearray) -> None:
@@ -447,11 +616,76 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         [StaticPathConfig(CARD_URL, str(CARD_FILE), cache_headers=True)]
     )
     add_extra_js_url(hass, f"{CARD_URL}?v={tag}")
+    websocket_api.async_register_command(hass, ws_workouts)
+    websocket_api.async_register_command(hass, ws_assign)
+    websocket_api.async_register_command(hass, ws_delete)
     return True
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/workouts", vol.Required("device_id"): str}
+)
+@callback
+def ws_workouts(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Return a treadmill's workout history, oldest first."""
+    if tm := _ws_treadmill(hass, connection, msg):
+        connection.send_result(msg["id"], tm.workouts)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/workouts/assign",
+        vol.Required("device_id"): str,
+        vol.Required("start"): str,
+        vol.Required("person"): vol.Any(None, cv.entity_domain("person")),
+    }
+)
+@callback
+def ws_assign(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Set who did a workout, identified by its start time."""
+    if not (tm := _ws_treadmill(hass, connection, msg)):
+        return
+    for w in tm.workouts:
+        if w["start"] == msg["start"]:
+            w["person"] = msg["person"]
+            tm.save_workouts()
+            tm._update_listeners()
+            connection.send_result(msg["id"], w)
+            return
+    connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "No workout with this start time")
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/workouts/delete", vol.Required("device_id"): str, vol.Required("start"): str}
+)
+@websocket_api.require_admin
+@callback
+def ws_delete(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Remove a workout, identified by its start time (e.g. a test run)."""
+    if not (tm := _ws_treadmill(hass, connection, msg)):
+        return
+    kept = [w for w in tm.workouts if w["start"] != msg["start"]]
+    if len(kept) == len(tm.workouts):
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "No workout with this start time")
+        return
+    tm.workouts[:] = kept
+    tm.save_workouts()
+    tm._update_listeners()
+    connection.send_result(msg["id"])
+
+
+def _ws_treadmill(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> Treadmill | None:
+    device = dr.async_get(hass).async_get(msg["device_id"])
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if device and entry.entry_id in device.config_entries and entry.state is ConfigEntryState.LOADED:
+            return entry.runtime_data
+    connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "No treadmill with this device id")
+    return None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: TreadmillConfigEntry) -> bool:
     treadmill = entry.runtime_data = Treadmill(hass, entry)
+    await treadmill.load_workouts()
     address = treadmill.address
 
     @callback

@@ -130,16 +130,21 @@ class Workout:
         self.last = {k: data[k] for k in COUNTERS if k in data}
         self.totals = dict.fromkeys(COUNTERS, 0.0)
         self.max_speed = self.max_incline = 0.0
+        self.min_speed = self.min_incline = float("inf")
+        self.incline_time = 0.0  # incline × seconds, for the time-weighted average
         self.hr: list[float] = []
 
     def update(self, data: dict[str, float], now: float, when: datetime) -> None:
         speed = data.get("speed", 0)
         if speed > 0:
-            self.moving += min(now - self.seen, 5)  # a gap in notifications is not movement
+            dt = min(now - self.seen, 5)  # a gap in notifications is not movement
+            incline = data.get("incline", 0)
+            self.moving += dt
+            self.incline_time += incline * dt
             self.last_moving = now
             self.end = when
-            self.max_speed = max(self.max_speed, speed)
-            self.max_incline = max(self.max_incline, data.get("incline", 0))
+            self.min_speed, self.max_speed = min(self.min_speed, speed), max(self.max_speed, speed)
+            self.min_incline, self.max_incline = min(self.min_incline, incline), max(self.max_incline, incline)
             if data.get("heart_rate"):
                 self.hr.append(data["heart_rate"])
         self.seen = now
@@ -159,8 +164,11 @@ class Workout:
             "distance": total("distance"),
             "calories": total("energy"),
             "elevation_gain": total("elevation_gain", 1),
+            "min_speed": round(self.min_speed, 2),
             "average_speed": round(self.totals["distance"] / self.moving * 3.6, 2),
             "max_speed": round(self.max_speed, 2),
+            "min_incline": round(self.min_incline, 1),
+            "average_incline": round(self.incline_time / self.moving, 1),
             "max_incline": round(self.max_incline, 1),
             "average_heart_rate": round(sum(self.hr) / len(self.hr)) if self.hr else None,
         }

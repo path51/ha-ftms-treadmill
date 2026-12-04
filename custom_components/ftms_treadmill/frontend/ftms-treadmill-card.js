@@ -397,6 +397,7 @@ const HISTORY_STYLE = `
   .main { text-align: right; font-weight: 500; font-variant-numeric: tabular-nums; }
   .sub { font-size: .85em; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
   .sub.r { text-align: right; }
+  .note { padding-top: 8px; border-top: 1px solid var(--divider-color); font-size: .75em; color: var(--secondary-text-color); }
   .empty { padding: 16px 0 4px; text-align: center; color: var(--secondary-text-color); }
   .warn { color: var(--error-color, #db4437); }
   .people { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
@@ -633,8 +634,10 @@ class FtmsTreadmillHistoryCard extends HTMLElement {
       return `${d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}, ${t}`;
     };
     $("list").innerHTML = rows.length ? rows.map((w) => {
-      const sub = [w.average_speed != null && `${(w.average_speed * u.perKmh).toFixed(1)} ${u.speed} avg`,
-        w.max_incline && `${+w.max_incline.toFixed(1)}% max incline`].filter(Boolean).join(" · ");
+      // Speed and incline as min / avg / max (older workouts have only avg and max).
+      const mam = (lo, avg, hi, f) => [lo, avg, hi].map((v) => (v == null ? "–" : f(v))).join(" / ");
+      const sub = [`Speed ${mam(w.min_speed, w.average_speed, w.max_speed, (v) => (v * u.perKmh).toFixed(1))} ${u.speed}`,
+        `Incline ${mam(w.min_incline, w.average_incline, w.max_incline, (v) => String(+v.toFixed(1)))} %`].join("<br>");
       const sub2 = [w.calories && `${w.calories} kcal`, w.average_heart_rate && `${w.average_heart_rate} bpm`]
         .filter(Boolean).join(" · ");
       const dist = w.distance != null ? ` · ${(w.distance * u.perM).toFixed(2)} ${u.dist}` : "";
@@ -644,7 +647,7 @@ class FtmsTreadmillHistoryCard extends HTMLElement {
       return `<div class="row"><div class="when">${when(new Date(w.start))}${tag}</div>
         <div class="main">${fmtTime(w.duration)}${dist}</div>
         <div class="sub">${sub}</div><div class="sub r">${sub2}</div></div>`;
-    }).join("") : `<div class="empty">No workouts this ${PERIODS[this._period].label.toLowerCase()}.
+    }).join("") + `<div class="note">Speed and incline: min / avg / max</div>` : `<div class="empty">No workouts this ${PERIODS[this._period].label.toLowerCase()}.
       Workouts are recorded when the belt has run for at least 2 minutes.</div>`;
   }
 }
